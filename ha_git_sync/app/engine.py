@@ -128,14 +128,15 @@ class Engine:
             self.set_state(busy=False)
             self.lock.release()
 
-    def run(self, *args, cwd=None, timeout=120, ok=(0,)):
+    def run(self, *args, cwd=None, timeout=120, ok=(0,), preserve_output=False):
         try:
             process = subprocess.run(args, cwd=cwd, env=self.env, capture_output=True, timeout=timeout, check=False)
         except (OSError, subprocess.TimeoutExpired) as err:
             raise SyncError("Git/SSH kunde inte slutföra operationen. Kontrollera åtkomst och nätverk.") from err
         if process.returncode not in ok:
             raise SyncError("Git/SSH nekade operationen. Kontrollera deploy key, branch och eventuella Git-konflikter.")
-        return process.stdout.decode("utf-8", errors="replace").strip()
+        output = process.stdout.decode("utf-8", errors="replace")
+        return output if preserve_output else output.strip()
 
     def git(self, *args, cwd=None, **kwargs):
         return self.run("git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args, cwd=cwd, **kwargs)
@@ -328,7 +329,7 @@ class Engine:
                     raise SyncError("Misstänkta hemligheter i: " + ", ".join(sensitive) + ". Flytta dem till secrets innan synkning.")
                 before = remote if mode == "push" else local
                 before_normal = canonical_yaml(before)
-                desired_normal = canonical_yaml(desired)
+                desired_normal = desired if mode == "push" else canonical_yaml(desired)
                 change_list = changes(before_normal, desired_normal)
                 for change in change_list:
                     name = change["path"]
@@ -346,12 +347,18 @@ class Engine:
                 raise
 
     def consume_plan(self, plan_id, mode):
-        plan = self.plans.pop(plan_id, None)
-        if plan is None or plan["mode"] != mode or time.time() - plan["created"] >= 900:
+        plan = self.plans.get(plan_id) if isinstance(plan_id, str) else None
+        if plan is None or plan["mode"] != mode:
             raise SyncError("Förhandsgranskningen har gått ut. Granska på nytt.")
-        if digest(self.current()) != plan["local_digest"]:
+        del self.plans[plan_id]
+        try:
+            if time.time() - plan["created"] >= 900:
+                raise SyncError("Förhandsgranskningen har gått ut. Granska på nytt.")
+            if digest(self.current()) != plan["local_digest"]:
+                raise SyncError("HA-filer eller dashboard ändrades efter granskningen. Granska på nytt.")
+        except Exception:
             shutil.rmtree(plan["work"], ignore_errors=True)
-            raise SyncError("HA-filer eller dashboard ändrades efter granskningen. Granska på nytt.")
+            raise
         return plan
 
     def push(self, plan_id, message):
@@ -382,8 +389,8 @@ class Engine:
                         path.unlink(missing_ok=True)
                 # Explicit paths prevent staging documentation, secrets or the add-on itself.
                 names = [change["path"] for change in plan["changes"]]
-                self.git("add", "-A", "--", *names, cwd=plan["work"])
-                staged = self.git("diff", "--cached", "--name-only", "-z", cwd=plan["work"])
+                self.git("--literal-pathspecs", "add", "-A", "--", *names, cwd=plan["work"])
+                staged = self.git("diff", "--cached", "--name-only", "-z", cwd=plan["work"], preserve_output=True)
                 if set(filter(None, staged.split("\0"))) != set(names):
                     raise SyncError("Git index stämmer inte med granskningen. Kontrollera repots ignore-regler och granska på nytt.")
                 self.git("commit", "-m", message.strip(), cwd=plan["work"])

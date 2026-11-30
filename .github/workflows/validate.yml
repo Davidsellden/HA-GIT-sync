@@ -2,7 +2,7 @@ name: Validate Home Assistant Git Sync
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, 'review/**']
 permissions:
   contents: read
 jobs:

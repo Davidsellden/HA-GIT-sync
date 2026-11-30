@@ -10,8 +10,8 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function api(path, body) {
   const response = await fetch(path, body === undefined ? {} : {method:"POST", headers:{"Content-Type":"application/json", "X-CSRF-Token":csrf}, body:JSON.stringify(body)});
-  const result = await response.json();
-  if (!response.ok) throw new Error(translateBackend(result.error) || t("Kunde inte nå tillägget.", "Could not reach the add-on."));
+  const result = await response.json().catch(() => null);
+  if (!response.ok || result === null) throw new Error(translateBackend(result?.error) || t("Kunde inte nå tillägget.", "Could not reach the add-on."));
   return result;
 }
 function error(message) { $("error").textContent = message || ""; $("error").hidden = !message; }
@@ -98,10 +98,12 @@ function updateNewBranch() { $("new-branch-fields").hidden = $("push-branch").va
 function invalidatePreview() { plan = null; $("preview").hidden = true; }
 function renderFiles() {
   const query = $("file-search").value.toLowerCase();
+  const includedFolders = [...selectedPaths].filter(rule => rule.endsWith("/"));
+  const excludedPaths = pathLines("exclude-paths");
   $("file-list").replaceChildren(...fileCatalog.filter(entry => entry.path.toLowerCase().includes(query)).map(entry => {
     const row = document.createElement("label"), box = document.createElement("input"), name = document.createElement("span");
-    const inherited = [...selectedPaths].some(rule => rule.endsWith("/") && rule !== entry.path && entry.path.startsWith(rule));
-    const excluded = pathLines("exclude-paths").some(rule => rule.endsWith("/") ? entry.path.startsWith(rule) : entry.path === rule);
+    const inherited = includedFolders.some(rule => rule !== entry.path && entry.path.startsWith(rule));
+    const excluded = excludedPaths.some(rule => rule.endsWith("/") ? entry.path.startsWith(rule) : entry.path === rule);
     row.className = "file-row" + (entry.blocked ? " blocked" : ""); box.type = "checkbox"; box.checked = !entry.blocked && !excluded && (selectedPaths.has(entry.path) || inherited);
     box.disabled = busy || inherited || entry.blocked; box.dataset.inherited = inherited ? "1" : "0"; box.dataset.blocked = entry.blocked ? "1" : "0";
     box.addEventListener("change", () => { if (box.checked) selectedPaths.add(entry.path); else selectedPaths.delete(entry.path); renderFiles(); invalidatePreview(); });

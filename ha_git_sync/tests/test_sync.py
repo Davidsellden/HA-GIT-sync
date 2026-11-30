@@ -14,7 +14,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 
 from engine import Engine
-from files import SyncError, canonical_yaml, inventory, managed, parse_dashboard, scan_secrets, text_diff, validate_yaml
+from files import Scope, SyncError, canonical_yaml, inventory, managed, parse_dashboard, read_file, scan_secrets, text_diff, validate_yaml
 from server import create_app
 
 
@@ -322,7 +322,7 @@ class SyncTests(unittest.TestCase):
         original_git = self.engine.git
         def stage_extra(*args, **kwargs):
             result = original_git(*args, **kwargs)
-            if args[0] == "add":
+            if args[:2] == ("--literal-pathspecs", "add"):
                 (kwargs["cwd"] / "README.md").write_text("unexpected change\n")
                 original_git("add", "README.md", **kwargs)
             return result
@@ -402,9 +402,26 @@ class SyncTests(unittest.TestCase):
 
     def test_expired_preview_is_rejected(self):
         plan = self.engine.preview("pull", "main")
+        work = self.engine.plans[plan["id"]]["work"]
         self.engine.plans[plan["id"]]["created"] -= 901
         with self.assertRaisesRegex(SyncError, "gått ut"):
             self.engine.pull(plan["id"])
+        self.assertFalse(work.exists())
+
+    def test_wrong_operation_does_not_consume_preview(self):
+        plan = self.engine.preview("push", "main")
+        with self.assertRaises(SyncError):
+            self.engine.pull(plan["id"])
+        self.assertFalse(self.engine.push(plan["id"], "Save")["changed"])
+
+    def test_stages_selected_file_names_literally(self):
+        name = " test[1].yaml"
+        (self.config / name).write_bytes(b"test: true\n")
+        self.engine.configure_scope(["configuration.yaml", name], [])
+        plan = self.engine.preview("push", "ha/literal")
+        result = self.engine.push(plan["id"], "Save")
+        self.assertTrue(result["changed"])
+        self.assertEqual(self.git("show", f"ha/literal:{name}"), "test: true")
 
     def test_operation_lock_prevents_overlap(self):
         with self.engine.operation():
@@ -428,6 +445,21 @@ class SyncTests(unittest.TestCase):
     def test_token_inside_command_is_flagged_without_value(self):
         content = b"shell_command:\n  upload: 'curl -H \"Authorization: Bearer abcdefghijklmnopqrstuvwxyz\" example'\n"
         self.assertEqual(scan_secrets({"configuration.yaml": content}), ["configuration.yaml"])
+
+    def test_secret_scan_handles_recursive_lists_and_checks_actual_secret_tags(self):
+        content = b"recursive: &items\n  - *items\n  - password: !secret ha_password\n"
+        self.assertEqual(scan_secrets({"configuration.yaml": content}), [])
+        unsafe = content.replace(b"!secret ha_password", b"sample")
+        self.assertEqual(scan_secrets({"configuration.yaml": unsafe}), ["configuration.yaml"])
+        fake_tag = b'{"password":{"__ha_tag__":"secret","value":"sample"}}'
+        self.assertEqual(scan_secrets({"sample.json": fake_tag}), ["sample.json"])
+
+    def test_overlapping_scope_only_reads_each_file_once(self):
+        scope = Scope(["www/", "www/image.svg"])
+        with patch("files.read_file", wraps=read_file) as read:
+            snapshot = inventory(self.config, scope)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(list(snapshot), ["www/image.svg"])
 
     def test_last_successful_operation_is_persistent(self):
         (self.config / "configuration.yaml").write_text("default_config:\n# persist\n")
@@ -559,6 +591,9 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(client.post("/api/jobs", json={"action": "branches"}, environ_overrides=trusted).status_code, 403)
         csrf = response.json["csrf"]
         self.assertEqual(client.post("/api/jobs", json={"action": "unknown"}, headers={"X-CSRF-Token": csrf}, environ_overrides=trusted).status_code, 400)
+        malformed = client.post("/api/jobs", json={"action": []}, headers={"X-CSRF-Token": csrf}, environ_overrides=trusted)
+        self.assertEqual(malformed.status_code, 400)
+        self.assertTrue(malformed.json["error"])
         response = client.post("/api/jobs", json={"action": "branches"}, headers={"X-CSRF-Token": csrf}, environ_overrides=trusted)
         self.assertEqual(response.status_code, 202)
         for _ in range(100):

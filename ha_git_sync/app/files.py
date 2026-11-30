@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
 import difflib
 import json
@@ -99,8 +100,20 @@ def safe_path(root: Path, name: str) -> Path:
 
 
 def inventory(root: Path, scope=None, skip_paths=()) -> dict[str, bytes]:
+    result: dict[str, bytes] = {}
+    total_size = 0
+
+    def add(name, path):
+        nonlocal total_size
+        if name in result:
+            return
+        content = read_file(path)
+        total_size += len(content)
+        if total_size > MAX_TOTAL:
+            raise SyncError("De valda filerna överstiger 64 MB.")
+        result[name] = content
+
     if scope is not None:
-        result = {}
         for rule in scope.includes:
             name = rule.rstrip("/")
             start = safe_path(root, name)
@@ -114,15 +127,12 @@ def inventory(root: Path, scope=None, skip_paths=()) -> dict[str, bytes]:
                     for filename in names:
                         candidate = (Path(parent) / filename).relative_to(root).as_posix()
                         if candidate not in skip_paths and scope.accepts(candidate):
-                            result[candidate] = read_file(safe_path(root, candidate))
+                            add(candidate, safe_path(root, candidate))
                     for d in directories:
                         safe_path(root, (Path(parent) / d).relative_to(root).as_posix())
             elif name not in skip_paths and scope.accepts(name):
-                result[name] = read_file(start)
-        if sum(map(len, result.values())) > MAX_TOTAL:
-            raise SyncError("De valda filerna överstiger 64 MB.")
+                add(name, start)
         return result
-    result: dict[str, bytes] = {}
     for folder in [*sorted(YAML_DIRS), "www"]:
         start = safe_path(root, folder)
         if not start.exists():
@@ -136,20 +146,21 @@ def inventory(root: Path, scope=None, skip_paths=()) -> dict[str, bytes]:
             for filename in names:
                 name = (Path(parent) / filename).relative_to(root).as_posix()
                 if managed(name):
-                    result[name] = read_file(safe_path(root, name))
+                    add(name, safe_path(root, name))
     for name in sorted(ROOT_FILES):
         path = safe_path(root, name)
         if path.exists():
-            result[name] = read_file(path)
-    if sum(map(len, result.values())) > MAX_TOTAL:
-        raise SyncError("De valda filerna överstiger 64 MB.")
+            add(name, path)
     return result
 
 
 def read_file(path: Path) -> bytes:
-    if not path.is_file() or path.stat().st_size > MAX_FILE:
-        raise SyncError(f"Filen är inte en vanlig fil eller överstiger 10 MB: {path.name}")
-    return path.read_bytes()
+    if path.is_file() and path.stat().st_size <= MAX_FILE:
+        with path.open("rb") as stream:
+            content = stream.read(MAX_FILE + 1)
+        if len(content) <= MAX_FILE:
+            return content
+    raise SyncError(f"Filen är inte en vanlig fil eller överstiger 10 MB: {path.name}")
 
 
 def digest(data: dict[str, bytes]) -> str:
@@ -185,11 +196,12 @@ def canonical_yaml(data: dict[str, bytes]) -> dict[str, bytes]:
             continue
         normalized = content.replace(b"\r\n", b"\n")
         candidate = normalized.rstrip(b"\n") + b"\n" if normalized else b""
-        try:
-            if yaml.load(normalized, Loader=HALoader) == yaml.load(candidate, Loader=HALoader):
-                normalized = candidate
-        except (yaml.YAMLError, SyncError, UnicodeError, ValueError, TypeError, RecursionError):
-            pass
+        if candidate != normalized:
+            try:
+                if yaml.load(normalized, Loader=HALoader) == yaml.load(candidate, Loader=HALoader):
+                    normalized = candidate
+            except (yaml.YAMLError, SyncError, UnicodeError, ValueError, TypeError, RecursionError):
+                pass
         result[name] = normalized
     return result
 
@@ -218,10 +230,16 @@ class HALoader(yaml.SafeLoader):
     """Parse HA tags without resolving secrets, includes, or executing constructors."""
 
 
+@dataclass(frozen=True)
+class HATag:
+    name: str
+    value: str
+
+
 def ha_tag(loader, suffix, node):
     if suffix not in {"secret", "input", "include", "include_dir_list", "include_dir_named", "include_dir_merge_list", "include_dir_merge_named"}:
         raise SyncError("Okänd YAML-tagg.")
-    return {"__ha_tag__": suffix, "value": loader.construct_scalar(node)}
+    return HATag(suffix, loader.construct_scalar(node))
 
 
 def unique_mapping(loader, node, deep=False):
@@ -265,15 +283,21 @@ def scan_secrets(data: dict[str, bytes]) -> list[str]:
     """Conservative heuristic: report file names only, never secret values."""
     found = []
     def inspect(value):
-        if isinstance(value, dict):
-            for key, child in value.items():
-                if SENSITIVE_KEYS.search(str(key)) and child not in (None, ""):
-                    if not (isinstance(child, dict) and child.get("__ha_tag__") == "secret"):
-                        return True
-                if inspect(child):
-                    return True
-        elif isinstance(value, list):
-            return any(inspect(item) for item in value)
+        seen = set()
+        pending = [value]
+        while pending:
+            item = pending.pop()
+            if not isinstance(item, (dict, list)) or id(item) in seen:
+                continue
+            seen.add(id(item))
+            if isinstance(item, dict):
+                for key, child in item.items():
+                    if SENSITIVE_KEYS.search(str(key)) and child not in (None, ""):
+                        if not (isinstance(child, HATag) and child.name == "secret"):
+                            return True
+                    pending.append(child)
+            else:
+                pending.extend(item)
         return False
     for name, content in data.items():
         if (b"-----BEGIN " in content and b"PRIVATE KEY-----" in content) or SENSITIVE_TEXT.search(content):

@@ -34,7 +34,7 @@ def create_app(engine=None, testing=False):
         if not testing and request.remote_addr != "172.30.32.2":
             return jsonify(error="Öppna panelen via Home Assistants ingress."), 403
         if request.method == "POST":
-            if not secrets.compare_digest(request.headers.get("X-CSRF-Token", ""), csrf):
+            if not secrets.compare_digest(request.headers.get("X-CSRF-Token", "").encode(), csrf.encode()):
                 return jsonify(error="Panelen behöver laddas om."), 403
             if not request.is_json:
                 return jsonify(error="JSON krävs."), 400
@@ -56,12 +56,15 @@ def create_app(engine=None, testing=False):
 
     @app.get("/api/status")
     def status():
-        active = jobs.get(current_job)
-        return jsonify(csrf=csrf, active_job={"id": current_job, "action": active["action"]} if active and not active["done"] else None, **engine.status())
+        with job_lock:
+            active = jobs.get(current_job)
+            active_job = {"id": active["id"], "action": active["action"]} if active and not active["done"] else None
+        return jsonify(csrf=csrf, active_job=active_job, **engine.status())
 
     @app.get("/api/jobs/<job_id>")
     def get_job(job_id):
-        job = jobs.get(job_id)
+        with job_lock:
+            job = jobs.get(job_id)
         if job is None:
             return jsonify(error="Operationen hittades inte. Ladda om panelen och kontrollera status."), 404
         return jsonify(job)
@@ -69,7 +72,7 @@ def create_app(engine=None, testing=False):
     @app.post("/api/jobs")
     def start_job():
         nonlocal current_job
-        body = request.get_json()
+        body = request.get_json(silent=True)
         if not isinstance(body, dict):
             return jsonify(error="Ogiltig begäran."), 400
         action = body.get("action")
@@ -87,31 +90,35 @@ def create_app(engine=None, testing=False):
             "restore": engine.restore,
             "restart": engine.restart,
         }
-        if action not in handlers:
+        if not isinstance(action, str) or action not in handlers:
             return jsonify(error="Okänd operation."), 400
-        if not job_lock.acquire(blocking=False):
-            return jsonify(error="En operation pågår redan."), 409
-        # Bound memory usage for long-running add-ons.
-        while len(jobs) > 30:
-            jobs.pop(next(iter(jobs)))
-        job_id = uuid.uuid4().hex
-        current_job = job_id
-        jobs[job_id] = {"id": job_id, "action": action, "done": False}
+        with job_lock:
+            if current_job is not None and not jobs[current_job]["done"]:
+                return jsonify(error="En operation pågår redan."), 409
+            if len(jobs) >= 30:
+                jobs.pop(next(iter(jobs)))
+            job_id = uuid.uuid4().hex
+            current_job = job_id
+            jobs[job_id] = {"id": job_id, "action": action, "done": False}
 
         def worker():
             try:
-                result = handlers[action]()
-                jobs[job_id] = {"id": job_id, "action": action, "done": True, "result": result}
+                outcome = {"result": handlers[action]()}
             except SyncError as error:
-                jobs[job_id] = {"id": job_id, "action": action, "done": True, "error": str(error)}
+                outcome = {"error": str(error)}
             except Exception:
                 # Do not log captured subprocess output or request bodies.
                 logging.error("Operation %s failed unexpectedly", action)
-                jobs[job_id] = {"id": job_id, "action": action, "done": True, "error": "Oväntat fel. Kontrollera återställningsstatus."}
-            finally:
-                job_lock.release()
+                outcome = {"error": "Oväntat fel. Kontrollera återställningsstatus."}
+            with job_lock:
+                jobs[job_id] = {"id": job_id, "action": action, "done": True, **outcome}
 
-        threading.Thread(target=worker, daemon=True).start()
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except RuntimeError:
+            with job_lock:
+                jobs[job_id] = {"id": job_id, "action": action, "done": True, "error": "Operationen kunde inte startas."}
+            return jsonify(error="Operationen kunde inte startas."), 500
         return jsonify(id=job_id), 202
 
     return app
