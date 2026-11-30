@@ -286,12 +286,17 @@ class Engine:
         return plan_id, work, sha, branch not in branches
 
     def cleanup_plans(self):
+        now = time.time()
+        for plan_id, plan in list(self.plans.items()):
+            if now - plan["created"] >= 900:
+                del self.plans[plan_id]
+                shutil.rmtree(plan["work"], ignore_errors=True)
+        active = {plan["work"] for plan in self.plans.values()}
         folder = self.data / "plans"
         if folder.exists():
             for child in folder.iterdir():
-                if child.is_dir() and time.time() - child.stat().st_mtime > 900:
+                if child not in active and child.is_dir() and now - child.stat().st_mtime > 900:
                     shutil.rmtree(child)
-        self.plans = {k: v for k, v in self.plans.items() if time.time() - v["created"] < 900}
 
     def preview(self, mode, branch, allow_deletions=False):
         if mode not in {"push", "pull"}:

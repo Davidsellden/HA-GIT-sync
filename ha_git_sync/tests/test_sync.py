@@ -2,6 +2,7 @@
 
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -413,6 +414,15 @@ class SyncTests(unittest.TestCase):
         with self.assertRaises(SyncError):
             self.engine.pull(plan["id"])
         self.assertFalse(self.engine.push(plan["id"], "Save")["changed"])
+
+    def test_preview_remains_available_when_checkout_is_older(self):
+        plan = self.engine.preview("push", "main")
+        work = self.engine.plans[plan["id"]]["work"]
+        old = time.time() - 901
+        os.utime(work, (old, old))
+        self.engine.cleanup_plans()
+        self.assertTrue(work.is_dir())
+        self.assertIn(plan["id"], self.engine.plans)
 
     def test_stages_selected_file_names_literally(self):
         name = " test[1].yaml"

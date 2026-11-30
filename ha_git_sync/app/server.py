@@ -102,6 +102,7 @@ def create_app(engine=None, testing=False):
             jobs[job_id] = {"id": job_id, "action": action, "done": False}
 
         def worker():
+            outcome = {"error": "Oväntat fel. Kontrollera återställningsstatus."}
             try:
                 outcome = {"result": handlers[action]()}
             except SyncError as error:
@@ -109,9 +110,9 @@ def create_app(engine=None, testing=False):
             except Exception:
                 # Do not log captured subprocess output or request bodies.
                 logging.error("Operation %s failed unexpectedly", action)
-                outcome = {"error": "Oväntat fel. Kontrollera återställningsstatus."}
-            with job_lock:
-                jobs[job_id] = {"id": job_id, "action": action, "done": True, **outcome}
+            finally:
+                with job_lock:
+                    jobs[job_id] = {"id": job_id, "action": action, "done": True, **outcome}
 
         try:
             threading.Thread(target=worker, daemon=True).start()
